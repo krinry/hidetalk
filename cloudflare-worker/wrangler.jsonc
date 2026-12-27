@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "hidetalk",
   "main": "src/index.ts",
-  "compatibility_date": "2026-12-27",
+  "compatibility_date": "2026-11-23",
   "assets": {
     "directory": "../ui/dist",
     "binding": "ASSETS",

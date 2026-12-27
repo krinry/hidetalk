@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 interface OnboardingScreenProps {
   busy: boolean;
   error: string | null;
   runtimeLabel: string;
   backendReady: boolean;
-  onCreateIdentity: (label: string, ephemeral: boolean) => Promise<void>;
+  signalingUrl: string;
+  onCreateIdentity: (label: string, ephemeral: boolean, signalingUrl: string) => Promise<void>;
 }
 
 export function OnboardingScreen({
@@ -13,14 +14,20 @@ export function OnboardingScreen({
   error,
   runtimeLabel,
   backendReady,
+  signalingUrl,
   onCreateIdentity,
 }: OnboardingScreenProps) {
   const [label, setLabel] = useState('');
   const [ephemeral, setEphemeral] = useState(true);
+  const [serverUrl, setServerUrl] = useState(signalingUrl);
+
+  useEffect(() => {
+    setServerUrl(signalingUrl);
+  }, [signalingUrl]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void onCreateIdentity(label.trim(), ephemeral);
+    void onCreateIdentity(label.trim(), ephemeral, serverUrl.trim());
   };
 
   return (
@@ -72,6 +79,23 @@ export function OnboardingScreen({
               value={label}
               onChange={(e) => setLabel(e.target.value)}
             />
+          </div>
+
+          <div className="field">
+            <label htmlFor="onboarding-signal-url">Signaling Server URL (Cloudflare Worker or local)</label>
+            <input
+              id="onboarding-signal-url"
+              className="input mono"
+              type="text"
+              placeholder="wss://your-worker.workers.dev/ws"
+              value={serverUrl}
+              onChange={(e) => setServerUrl(e.target.value)}
+            />
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              Accepts <span className="mono">https://...</span> or{' '}
+              <span className="mono">wss://.../ws</span>. You can test or change STUN/TURN URLs
+              anytime in <strong>Settings</strong>.
+            </span>
           </div>
 
           <label className="toggle-row" htmlFor="ephemeral-mode" style={{ borderBottom: 'none', padding: 0 }}>

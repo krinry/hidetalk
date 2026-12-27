@@ -10,6 +10,7 @@ import {
   CallManager,
   DataChannelManager,
   defaultSignalingUrlForRuntime,
+  normalizeSignalingUrl,
   SignalingClient,
 } from './transport/p2p';
 import {
@@ -319,10 +320,23 @@ export default function App() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [activeSession?.messages.length]);
 
-  const handleCreateIdentity = async (label: string, ephemeral: boolean) => {
+  const handleCreateIdentity = async (
+    label: string,
+    ephemeral: boolean,
+    signalingUrlInput: string
+  ) => {
     setBusy(true);
     setError(null);
     try {
+      if (snapshot && signalingUrlInput.trim()) {
+        const normalizedUrl = normalizeSignalingUrl(signalingUrlInput);
+        if (normalizedUrl !== snapshot.settings.signaling_url) {
+          await backend.updateSettings({
+            ...snapshot.settings,
+            signaling_url: normalizedUrl,
+          });
+        }
+      }
       await backend.initIdentity(label, ephemeral);
       await refreshSnapshot();
     } catch (err) {
@@ -353,8 +367,14 @@ export default function App() {
   const handleSaveSettings = async (next: PrivacySettings) => {
     setError(null);
     try {
+      const prevUrl = snapshot?.settings.signaling_url;
       await backend.updateSettings(next);
       await refreshSnapshot();
+      if (prevUrl && prevUrl !== next.signaling_url && snapshot) {
+        for (const s of snapshot.sessions) {
+          signalRef.current?.join(s.room_id, next.signaling_url);
+        }
+      }
       setNotice('Privacy settings updated.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save settings.');
@@ -598,29 +618,31 @@ export default function App() {
 
         <nav className="top-actions" aria-label="Primary actions">
           {snapshot?.identity && (
-            <>
-              <button
-                type="button"
-                className="btn btn-compact"
-                onClick={() => setPairModalOpen(true)}
-              >
-                New / Join Session
-              </button>
-              <button
-                type="button"
-                className="btn btn-compact"
-                onClick={() => setSettingsModalOpen(true)}
-              >
-                Settings
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger btn-compact"
-                onClick={() => void handleEmergencyWipe()}
-              >
-                Burn All
-              </button>
-            </>
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => setPairModalOpen(true)}
+            >
+              New / Join Session
+            </button>
+          )}
+          {snapshot && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => setSettingsModalOpen(true)}
+            >
+              Settings
+            </button>
+          )}
+          {snapshot?.identity && (
+            <button
+              type="button"
+              className="btn btn-danger btn-compact"
+              onClick={() => void handleEmergencyWipe()}
+            >
+              Burn All
+            </button>
           )}
           <button
             type="button"
@@ -638,6 +660,7 @@ export default function App() {
           error={error}
           runtimeLabel={runtimeLabel}
           backendReady={backendReady}
+          signalingUrl={snapshot?.settings.signaling_url ?? defaultSignalingUrlForRuntime()}
           onCreateIdentity={handleCreateIdentity}
         />
       ) : (
@@ -723,6 +746,28 @@ export default function App() {
                     Create a one-time invite link with QR verification, or join using a code
                     from your peer.
                   </p>
+                  <div
+                    className="notice-bar"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span style={{ fontSize: 13, wordBreak: 'break-all' }}>
+                      Signaling:{' '}
+                      <strong className="mono">{snapshot.settings.signaling_url}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => setSettingsModalOpen(true)}
+                    >
+                      Change URL
+                    </button>
+                  </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <button
                       type="button"
@@ -949,6 +994,7 @@ export default function App() {
       {settingsModalOpen && snapshot && (
         <SettingsModal
           settings={snapshot.settings}
+          hasIdentity={Boolean(snapshot.identity)}
           theme={theme}
           onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
           onSaveSettings={handleSaveSettings}

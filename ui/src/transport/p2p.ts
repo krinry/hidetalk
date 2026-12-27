@@ -8,12 +8,46 @@ export interface RoomTransportHandlers {
 }
 
 /**
+ * Normalize a user-provided Worker/server URL into a WebSocket signaling URL.
+ * Accepts `https://...`, `http://...`, `wss://...`, or `ws://...` and defaults
+ * empty paths to `/ws`.
+ */
+export function normalizeSignalingUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('Signaling URL cannot be empty.');
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol === 'https:') {
+    parsed.protocol = 'wss:';
+  } else if (parsed.protocol === 'http:') {
+    parsed.protocol = 'ws:';
+  } else if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new Error('Signaling URL must start with ws://, wss://, http://, or https://');
+  }
+  if (!parsed.pathname || parsed.pathname === '/') {
+    parsed.pathname = '/ws';
+  }
+  parsed.searchParams.delete('room');
+  return parsed.toString();
+}
+
+function deriveHttpOrigin(signalingUrl: string): string | null {
+  try {
+    const parsed = new URL(normalizeSignalingUrl(signalingUrl));
+    const protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+    return `${protocol}//${parsed.host}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Derive the WebSocket URL with `?room=<roomId>` so Cloudflare Worker routes
  * each 1-on-1 room directly to its own hibernatable Durable Object.
  */
 export function buildSignalingWsUrl(baseUrl: string, roomId: string): string {
-  const trimmed = baseUrl.trim();
-  const parsed = new URL(trimmed);
+  const parsed = new URL(normalizeSignalingUrl(baseUrl));
   parsed.searchParams.set('room', roomId);
   return parsed.toString();
 }
@@ -23,12 +57,85 @@ export function buildSignalingWsUrl(baseUrl: string, roomId: string): string {
  * so desktop, mobile, and web clients can fetch short-TTL Cloudflare TURN creds.
  */
 export function deriveIceServersEndpoint(signalingUrl: string): string | null {
+  const origin = deriveHttpOrigin(signalingUrl);
+  return origin ? `${origin}/api/ice-servers` : null;
+}
+
+export function deriveHealthEndpoint(signalingUrl: string): string | null {
+  const origin = deriveHttpOrigin(signalingUrl);
+  return origin ? `${origin}/health` : null;
+}
+
+export interface EndpointProbeResult {
+  ok: boolean;
+  normalizedUrl: string;
+  message: string;
+  turnEnabled?: boolean;
+}
+
+export async function probeSignalingEndpoint(rawUrl: string): Promise<EndpointProbeResult> {
+  let normalizedUrl: string;
   try {
-    const parsed = new URL(signalingUrl.trim());
-    const protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
-    return `${protocol}//${parsed.host}/api/ice-servers`;
-  } catch {
-    return null;
+    normalizedUrl = normalizeSignalingUrl(rawUrl);
+  } catch (err) {
+    return {
+      ok: false,
+      normalizedUrl: rawUrl.trim(),
+      message: err instanceof Error ? err.message : 'Invalid signaling URL.',
+    };
+  }
+
+  const healthUrl = deriveHealthEndpoint(normalizedUrl);
+  const iceUrl = deriveIceServersEndpoint(normalizedUrl);
+  if (!healthUrl) {
+    return { ok: false, normalizedUrl, message: 'Could not derive /health endpoint from URL.' };
+  }
+
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 6000);
+  try {
+    const healthRes = await fetch(healthUrl, { method: 'GET', signal: controller.signal });
+    if (!healthRes.ok) {
+      return {
+        ok: false,
+        normalizedUrl,
+        message: `Server responded HTTP ${healthRes.status} on /health.`,
+      };
+    }
+
+    let turnEnabled: boolean | undefined;
+    if (iceUrl) {
+      try {
+        const iceRes = await fetch(iceUrl, { method: 'GET', signal: controller.signal });
+        if (iceRes.ok) {
+          const iceData = (await iceRes.json()) as { turnEnabled?: boolean };
+          turnEnabled = Boolean(iceData.turnEnabled);
+        }
+      } catch {
+        // Optional endpoint for custom signaling servers like hidetalk-signal.
+      }
+    }
+
+    const modeNote =
+      turnEnabled === undefined
+        ? 'server healthy'
+        : turnEnabled
+        ? 'TURN relay enabled'
+        : 'STUN only (TURN secrets not set)';
+    return {
+      ok: true,
+      normalizedUrl,
+      turnEnabled,
+      message: `Connected: ${normalizedUrl} (${modeNote}).`,
+    };
+  } catch (err) {
+    const detail =
+      err instanceof Error && err.name === 'AbortError'
+        ? 'Request timed out after 6s.'
+        : 'Could not reach server (check URL, HTTPS/CORS, or that the server is running).';
+    return { ok: false, normalizedUrl, message: detail };
+  } finally {
+    window.clearTimeout(timeout);
   }
 }
 
@@ -79,17 +186,14 @@ export class SignalingClient {
 
   join(roomId: string, url: string): void {
     this.leave(roomId);
-    const trimmed = url.trim();
-    if (!trimmed.startsWith('ws://') && !trimmed.startsWith('wss://')) {
-      this.handlers.onError(roomId, 'Signaling URL must start with ws:// or wss://');
-      return;
-    }
-
     let wsUrl: string;
     try {
-      wsUrl = buildSignalingWsUrl(trimmed, roomId);
-    } catch {
-      this.handlers.onError(roomId, 'Invalid signaling WebSocket URL.');
+      wsUrl = buildSignalingWsUrl(url, roomId);
+    } catch (err) {
+      this.handlers.onError(
+        roomId,
+        err instanceof Error ? err.message : 'Invalid signaling WebSocket URL.'
+      );
       return;
     }
 
