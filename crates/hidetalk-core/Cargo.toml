@@ -1,0 +1,24 @@
+[package]
+name = "hidetalk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UI-agnostic, zero-storage E2EE P2P communication backend shared by Tauri v2, Web/WASM, and future CraftUI shells."
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+hex.workspace = true
+qrcode.workspace = true

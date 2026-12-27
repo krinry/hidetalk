@@ -1,0 +1,97 @@
+import { useState } from 'react';
+
+interface OnboardingScreenProps {
+  busy: boolean;
+  error: string | null;
+  tauriAvailable: boolean;
+  onCreateIdentity: (label: string, ephemeral: boolean) => Promise<void>;
+}
+
+export function OnboardingScreen({
+  busy,
+  error,
+  tauriAvailable,
+  onCreateIdentity,
+}: OnboardingScreenProps) {
+  const [label, setLabel] = useState('');
+  const [ephemeral, setEphemeral] = useState(true);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void onCreateIdentity(label.trim(), ephemeral);
+  };
+
+  return (
+    <main className="onboarding-wrap">
+      <section className="card onboarding-card" aria-labelledby="onboarding-title">
+        <div>
+          <h1 id="onboarding-title" className="brand-title">
+            HideTalk: Local Identity Setup
+          </h1>
+          <p style={{ color: 'var(--text-muted)', margin: '8px 0 0' }}>
+            Generate an Ed25519 + X25519 keypair directly on this device. No phone number,
+            email, password, or central account database is used.
+          </p>
+        </div>
+
+        <div className="notice-bar" role="note">
+          <strong>Realistic limits:</strong> Delivery is online-only (no server queue).
+          Sessions live in RAM by default and wipe when closed. OS malware, rooted devices,
+          or external cameras remain outside cryptographic protection.
+        </div>
+
+        {!tauriAvailable && (
+          <div className="error-bar" role="alert">
+            Standalone browser preview detected. Run via <span className="mono">cargo tauri dev</span>{' '}
+            to connect the native Rust <span className="mono">hidetalk-core</span> backend.
+          </div>
+        )}
+
+        {error && (
+          <div className="error-bar" role="alert">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="field">
+            <label htmlFor="identity-label">Optional local display alias</label>
+            <input
+              id="identity-label"
+              className="input"
+              type="text"
+              maxLength={32}
+              placeholder="Leave blank for random peer ID"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+          </div>
+
+          <label className="toggle-row" htmlFor="ephemeral-mode" style={{ borderBottom: 'none', padding: 0 }}>
+            <span>
+              <strong style={{ display: 'block' }}>Ephemeral session identity</strong>
+              <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                Creates a single-use keypair kept only in memory for this launch.
+              </span>
+            </span>
+            <input
+              id="ephemeral-mode"
+              type="checkbox"
+              checked={ephemeral}
+              onChange={(e) => setEphemeral(e.target.checked)}
+              style={{ width: 20, height: 20 }}
+            />
+          </label>
+
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={busy || !tauriAvailable}
+          >
+            {busy ? 'Generating keys...' : 'Generate Local Keypair'}
+          </button>
+        </form>
+      </section>
+    </main>
+  );
+}

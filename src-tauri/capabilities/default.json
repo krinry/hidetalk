@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capability set for the HideTalk main window (zero-storage, no filesystem/shell access).",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
