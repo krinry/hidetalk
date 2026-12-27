@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:wasm": "cargo build --manifest-path ../Cargo.toml -p hidetalk-wasm --target wasm32-unknown-unknown --release && wasm-bindgen ../target/wasm32-unknown-unknown/release/hidetalk_wasm.wasm --out-dir public/wasm --target web --no-typescript",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },

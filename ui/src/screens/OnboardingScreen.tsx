@@ -3,14 +3,16 @@ import { useState } from 'react';
 interface OnboardingScreenProps {
   busy: boolean;
   error: string | null;
-  tauriAvailable: boolean;
+  runtimeLabel: string;
+  backendReady: boolean;
   onCreateIdentity: (label: string, ephemeral: boolean) => Promise<void>;
 }
 
 export function OnboardingScreen({
   busy,
   error,
-  tauriAvailable,
+  runtimeLabel,
+  backendReady,
   onCreateIdentity,
 }: OnboardingScreenProps) {
   const [label, setLabel] = useState('');
@@ -40,12 +42,17 @@ export function OnboardingScreen({
           or external cameras remain outside cryptographic protection.
         </div>
 
-        {!tauriAvailable && (
+        {!backendReady && (
           <div className="error-bar" role="alert">
-            Standalone browser preview detected. Run via <span className="mono">cargo tauri dev</span>{' '}
-            to connect the native Rust <span className="mono">hidetalk-core</span> backend.
+            Rust WASM backend (<span className="mono">/wasm/hidetalk_wasm.js</span>) is not
+            built yet. Run <span className="mono">npm --prefix ui run build:wasm</span> for
+            browser hosting, or launch via <span className="mono">cargo tauri dev</span>.
           </div>
         )}
+
+        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+          Runtime backend: <strong className="mono">{runtimeLabel}</strong>
+        </div>
 
         {error && (
           <div className="error-bar" role="alert">
@@ -86,7 +93,7 @@ export function OnboardingScreen({
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={busy || !tauriAvailable}
+            disabled={busy || !backendReady}
           >
             {busy ? 'Generating keys...' : 'Generate Local Keypair'}
           </button>

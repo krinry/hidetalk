@@ -50,7 +50,7 @@ impl Default for PrivacySettings {
             default_ttl_seconds: None,
             ram_only_mode: true,
             signaling_url: "ws://127.0.0.1:8787/ws".into(),
-            stun_urls: vec!["stun:stun.l.google.com:19302".into()],
+            stun_urls: vec!["stun:stun.cloudflare.com:3478".into()],
         }
     }
 }

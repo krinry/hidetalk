@@ -8,11 +8,69 @@ export interface RoomTransportHandlers {
 }
 
 /**
- * Stateless WebSocket signaling client.
- * Routes opaque encrypted handshake and WireEnvelope payloads without reading or storing them.
+ * Derive the WebSocket URL with `?room=<roomId>` so Cloudflare Worker routes
+ * each 1-on-1 room directly to its own hibernatable Durable Object.
+ */
+export function buildSignalingWsUrl(baseUrl: string, roomId: string): string {
+  const trimmed = baseUrl.trim();
+  const parsed = new URL(trimmed);
+  parsed.searchParams.set('room', roomId);
+  return parsed.toString();
+}
+
+/**
+ * Derive the Worker HTTP origin from the configured WebSocket signaling URL
+ * so desktop, mobile, and web clients can fetch short-TTL Cloudflare TURN creds.
+ */
+export function deriveIceServersEndpoint(signalingUrl: string): string | null {
+  try {
+    const parsed = new URL(signalingUrl.trim());
+    const protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+    return `${protocol}//${parsed.host}/api/ice-servers`;
+  } catch {
+    return null;
+  }
+}
+
+export function defaultSignalingUrlForRuntime(): string {
+  if (typeof window !== 'undefined' && (window.location.protocol === 'https:' || window.location.protocol === 'http:')) {
+    const isLocalVite = window.location.hostname === 'localhost' && window.location.port === '1420';
+    if (!isLocalVite && !('__TAURI_INTERNALS__' in window)) {
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${window.location.host}/ws`;
+    }
+  }
+  return 'ws://127.0.0.1:8787/ws';
+}
+
+export async function fetchIceServers(settings: PrivacySettings): Promise<RTCIceServer[]> {
+  const fallback: RTCIceServer[] = settings.stun_urls
+    .filter((u) => u.trim().length > 0)
+    .map((urls) => ({ urls: urls.trim() }));
+
+  const endpoint = deriveIceServersEndpoint(settings.signaling_url);
+  if (!endpoint) return fallback;
+
+  try {
+    const res = await fetch(endpoint, { method: 'GET' });
+    if (!res.ok) return fallback;
+    const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+    if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+      return data.iceServers;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Stateless WebSocket signaling client (Cloudflare Durable Objects compatible).
+ * Used ONLY for session handshake + encrypted WebRTC SDP/ICE exchange.
  */
 export class SignalingClient {
   private sockets = new Map<string, WebSocket>();
+  private outbox = new Map<string, string[]>();
   private handlers: RoomTransportHandlers;
 
   constructor(handlers: RoomTransportHandlers) {
@@ -27,9 +85,17 @@ export class SignalingClient {
       return;
     }
 
+    let wsUrl: string;
+    try {
+      wsUrl = buildSignalingWsUrl(trimmed, roomId);
+    } catch {
+      this.handlers.onError(roomId, 'Invalid signaling WebSocket URL.');
+      return;
+    }
+
     let ws: WebSocket;
     try {
-      ws = new WebSocket(trimmed);
+      ws = new WebSocket(wsUrl);
     } catch {
       this.handlers.onError(roomId, 'Could not open signaling socket.');
       return;
@@ -41,6 +107,18 @@ export class SignalingClient {
       this.handlers.onSocketState(roomId, true);
       const joinFrame: SignalFrame = { type: 'join', room_id: roomId };
       ws.send(JSON.stringify(joinFrame));
+      const queued = this.outbox.get(roomId);
+      if (queued && queued.length > 0) {
+        for (const payloadJson of queued) {
+          const frame: SignalFrame = {
+            type: 'relay',
+            room_id: roomId,
+            payload_json: payloadJson,
+          };
+          ws.send(JSON.stringify(frame));
+        }
+        this.outbox.delete(roomId);
+      }
     };
 
     ws.onmessage = (event) => {
@@ -62,7 +140,7 @@ export class SignalingClient {
     };
 
     ws.onerror = () => {
-      this.handlers.onError(roomId, 'Signaling relay unreachable. Check URL or local server.');
+      this.handlers.onError(roomId, 'Signaling relay unreachable. Check URL or worker deploy.');
     };
 
     ws.onclose = () => {
@@ -75,8 +153,14 @@ export class SignalingClient {
 
   sendRelay(roomId: string, payloadJson: string): boolean {
     const ws = this.sockets.get(roomId);
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!ws || ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
       return false;
+    }
+    if (ws.readyState === WebSocket.CONNECTING) {
+      const queued = this.outbox.get(roomId) ?? [];
+      queued.push(payloadJson);
+      this.outbox.set(roomId, queued);
+      return true;
     }
     const frame: SignalFrame = {
       type: 'relay',
@@ -88,6 +172,7 @@ export class SignalingClient {
   }
 
   leave(roomId: string): void {
+    this.outbox.delete(roomId);
     const ws = this.sockets.get(roomId);
     if (!ws) return;
     if (ws.readyState === WebSocket.OPEN) {
@@ -105,6 +190,169 @@ export class SignalingClient {
   }
 }
 
+export interface PeerDataChannelCallbacks {
+  onSendSignal: (sessionId: string, kind: string, payloadJson: string) => Promise<void>;
+  onMessage: (sessionId: string, payloadJson: string) => void;
+  onConnectionMode: (sessionId: string, mode: ConnectionMode) => void;
+}
+
+/**
+ * Real WebRTC peer-to-peer `RTCDataChannel` manager.
+ *
+ * Once connected, ALL encrypted chat messages, typing/read flags, file offers,
+ * file chunks, and burn notices travel directly peer-to-peer (or via TURN relay
+ * in Relay-Only / strict CGNAT mode) without crossing the signaling Worker.
+ */
+export class DataChannelManager {
+  private peers = new Map<string, RTCPeerConnection>();
+  private channels = new Map<string, RTCDataChannel>();
+  private callbacks: PeerDataChannelCallbacks;
+
+  constructor(callbacks: PeerDataChannelCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  isOpen(sessionId: string): boolean {
+    const ch = this.channels.get(sessionId);
+    return Boolean(ch && ch.readyState === 'open');
+  }
+
+  send(sessionId: string, payloadJson: string): boolean {
+    const ch = this.channels.get(sessionId);
+    if (!ch || ch.readyState !== 'open') return false;
+    ch.send(payloadJson);
+    return true;
+  }
+
+  async connectInitiator(sessionId: string, settings: PrivacySettings): Promise<void> {
+    this.close(sessionId);
+    const pc = await this.createPeerConnection(sessionId, settings);
+    const channel = pc.createDataChannel('hidetalk-e2ee', { ordered: true });
+    this.bindChannel(sessionId, pc, channel);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await this.callbacks.onSendSignal(sessionId, 'dc_offer', JSON.stringify(offer));
+  }
+
+  async handleSignal(
+    sessionId: string,
+    settings: PrivacySettings,
+    kind: string,
+    payloadJson: string
+  ): Promise<void> {
+    if (kind === 'dc_offer') {
+      this.close(sessionId);
+      const pc = await this.createPeerConnection(sessionId, settings);
+      pc.ondatachannel = (ev) => {
+        this.bindChannel(sessionId, pc, ev.channel);
+      };
+      const offer = JSON.parse(payloadJson) as RTCSessionDescriptionInit;
+      await pc.setRemoteDescription(offer);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await this.callbacks.onSendSignal(sessionId, 'dc_answer', JSON.stringify(answer));
+      return;
+    }
+
+    const pc = this.peers.get(sessionId);
+    if (!pc) return;
+
+    if (kind === 'dc_answer') {
+      const answer = JSON.parse(payloadJson) as RTCSessionDescriptionInit;
+      await pc.setRemoteDescription(answer);
+    } else if (kind === 'dc_ice') {
+      const candidate = JSON.parse(payloadJson) as RTCIceCandidateInit;
+      await pc.addIceCandidate(candidate);
+    }
+  }
+
+  close(sessionId: string): void {
+    const ch = this.channels.get(sessionId);
+    if (ch) {
+      ch.onopen = null;
+      ch.onmessage = null;
+      ch.onclose = null;
+      ch.close();
+      this.channels.delete(sessionId);
+    }
+    const pc = this.peers.get(sessionId);
+    if (pc) {
+      pc.onicecandidate = null;
+      pc.onconnectionstatechange = null;
+      pc.ondatachannel = null;
+      pc.close();
+      this.peers.delete(sessionId);
+    }
+  }
+
+  closeAll(): void {
+    for (const sid of Array.from(this.peers.keys())) {
+      this.close(sid);
+    }
+  }
+
+  private async createPeerConnection(
+    sessionId: string,
+    settings: PrivacySettings
+  ): Promise<RTCPeerConnection> {
+    const iceServers = await fetchIceServers(settings);
+    const pc = new RTCPeerConnection({
+      iceServers,
+      iceTransportPolicy: settings.privacy_mode === 'relay_only' ? 'relay' : 'all',
+    });
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        void this.callbacks.onSendSignal(sessionId, 'dc_ice', JSON.stringify(ev.candidate));
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        void detectRouteMode(pc).then((mode) => {
+          this.callbacks.onConnectionMode(sessionId, mode);
+        });
+      } else if (pc.connectionState === 'connecting') {
+        this.callbacks.onConnectionMode(sessionId, 'connecting');
+      } else if (
+        pc.connectionState === 'failed' ||
+        pc.connectionState === 'disconnected' ||
+        pc.connectionState === 'closed'
+      ) {
+        this.callbacks.onConnectionMode(sessionId, 'offline');
+      }
+    };
+
+    this.peers.set(sessionId, pc);
+    return pc;
+  }
+
+  private bindChannel(
+    sessionId: string,
+    pc: RTCPeerConnection,
+    channel: RTCDataChannel
+  ): void {
+    this.channels.set(sessionId, channel);
+    channel.onopen = () => {
+      void detectRouteMode(pc).then((mode) => {
+        this.callbacks.onConnectionMode(sessionId, mode);
+      });
+    };
+    channel.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        this.callbacks.onMessage(sessionId, ev.data);
+      }
+    };
+    channel.onclose = () => {
+      if (this.channels.get(sessionId) === channel) {
+        this.channels.delete(sessionId);
+        this.callbacks.onConnectionMode(sessionId, 'offline');
+      }
+    };
+  }
+}
+
 export interface CallManagerCallbacks {
   onSendSignal: (callId: string, kind: string, payloadJson: string) => Promise<void>;
   onRemoteStream: (stream: MediaStream | null) => void;
@@ -114,9 +362,8 @@ export interface CallManagerCallbacks {
 }
 
 /**
- * WebRTC 1-on-1 encrypted call helper.
- * SDP and ICE messages are always wrapped in `hidetalk-core` E2EE ratchet envelopes
- * before crossing the signaling layer.
+ * WebRTC 1-on-1 encrypted voice & video call helper.
+ * SDP and ICE messages are wrapped in `hidetalk-core` E2EE ratchet envelopes.
  */
 export class CallManager {
   private pc: RTCPeerConnection | null = null;
@@ -138,7 +385,7 @@ export class CallManager {
 
     const stream = await this.acquireMedia(withVideo);
     this.localStream = stream;
-    const pc = this.createPeerConnection(settings, callId);
+    const pc = await this.createPeerConnection(settings, callId);
     for (const track of stream.getTracks()) {
       pc.addTrack(track, stream);
     }
@@ -174,7 +421,7 @@ export class CallManager {
         this.localStream = stream;
         onLocalStream?.(stream);
 
-        const pc = this.createPeerConnection(settings, callId);
+        const pc = await this.createPeerConnection(settings, callId);
         for (const track of stream.getTracks()) {
           pc.addTrack(track, stream);
         }
@@ -254,11 +501,11 @@ export class CallManager {
     });
   }
 
-  private createPeerConnection(settings: PrivacySettings, callId: string): RTCPeerConnection {
-    const iceServers: RTCIceServer[] = settings.stun_urls
-      .filter((u) => u.trim().length > 0)
-      .map((urls) => ({ urls: urls.trim() }));
-
+  private async createPeerConnection(
+    settings: PrivacySettings,
+    callId: string
+  ): Promise<RTCPeerConnection> {
+    const iceServers = await fetchIceServers(settings);
     const pc = new RTCPeerConnection({
       iceServers,
       iceTransportPolicy: settings.privacy_mode === 'relay_only' ? 'relay' : 'all',
@@ -278,7 +525,7 @@ export class CallManager {
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
-        void this.detectRouteMode(pc);
+        void detectRouteMode(pc).then((mode) => this.callbacks.onConnectionMode(mode));
       } else if (pc.connectionState === 'connecting') {
         this.callbacks.onConnectionMode('connecting');
       } else if (
@@ -293,22 +540,22 @@ export class CallManager {
     this.pc = pc;
     return pc;
   }
+}
 
-  private async detectRouteMode(pc: RTCPeerConnection): Promise<void> {
-    try {
-      const stats = await pc.getStats();
-      for (const report of stats.values()) {
-        if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-          const local = stats.get(report.localCandidateId);
-          const remote = stats.get(report.remoteCandidateId);
-          const isRelayed =
-            local?.candidateType === 'relay' || remote?.candidateType === 'relay';
-          this.callbacks.onConnectionMode(isRelayed ? 'relayed' : 'direct_p2p');
-          return;
-        }
+async function detectRouteMode(pc: RTCPeerConnection): Promise<ConnectionMode> {
+  try {
+    const stats = await pc.getStats();
+    for (const report of stats.values()) {
+      if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+        const local = stats.get(report.localCandidateId);
+        const remote = stats.get(report.remoteCandidateId);
+        const isRelayed =
+          local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+        return isRelayed ? 'relayed' : 'direct_p2p';
       }
-    } catch {
-      // Ignore stats error and fall back to existing badge state.
     }
+  } catch {
+    // Ignore stats errors.
   }
+  return 'direct_p2p';
 }

@@ -6,7 +6,12 @@ import { FileTransferSheet } from './screens/FileTransferSheet';
 import { OnboardingScreen } from './screens/OnboardingScreen';
 import { PairVerifyModal } from './screens/PairVerifyModal';
 import { SettingsModal } from './screens/SettingsModal';
-import { CallManager, SignalingClient } from './transport/p2p';
+import {
+  CallManager,
+  DataChannelManager,
+  defaultSignalingUrlForRuntime,
+  SignalingClient,
+} from './transport/p2p';
 import {
   base64ToUint8Array,
   bytesToBase64,
@@ -15,10 +20,13 @@ import {
 } from './utils/format';
 
 export default function App() {
-  const tauriAvailable = isTauriRuntime();
+  const [backendReady, setBackendReady] = useState(isTauriRuntime());
+  const [runtimeLabel, setRuntimeLabel] = useState(
+    isTauriRuntime() ? 'tauri-native (hidetalk-core)' : 'loading wasm...'
+  );
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [snapshot, setSnapshot] = useState<AppStateSnapshot | null>(null);
-  const [loading, setLoading] = useState<boolean>(tauriAvailable);
+  const [loading, setLoading] = useState<boolean>(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -42,20 +50,33 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const snapshotRef = useRef<AppStateSnapshot | null>(null);
   const signalRef = useRef<SignalingClient | null>(null);
+  const dataChannelRef = useRef<DataChannelManager | null>(null);
   const callManagerRef = useRef<CallManager | null>(null);
   const typingTimerRef = useRef<number | null>(null);
 
   snapshotRef.current = snapshot;
 
+  // Prefer direct WebRTC DataChannel whenever open; fall back to encrypted signaling relay only
+  // while DataChannel negotiation is still in progress.
+  const sendEncryptedPayload = useCallback(
+    (sessionId: string, roomId: string, wireEnvelopeJson: string) => {
+      if (dataChannelRef.current?.send(sessionId, wireEnvelopeJson)) {
+        return true;
+      }
+      return signalRef.current?.sendRelay(roomId, wireEnvelopeJson) ?? false;
+    },
+    []
+  );
+
   const refreshSnapshot = useCallback(async () => {
-    if (!tauriAvailable) return;
+    if (!backendReady) return;
     const next = await backend.getSnapshot();
     setSnapshot(next);
     setActiveSessionId((prev) => {
       if (prev && next.sessions.some((s) => s.session_id === prev)) return prev;
       return next.sessions[0]?.session_id ?? null;
     });
-  }, [tauriAvailable]);
+  }, [backendReady]);
 
   // Apply theme attribute to document root (both modes verified for WCAG AA contrast).
   useEffect(() => {
@@ -74,22 +95,79 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pairModalOpen, settingsModalOpen, filesModalOpen]);
 
-  // Helper to send an encrypted file's remaining chunks once receiver accepts.
+  // Helper to send an encrypted file's remaining chunks over WebRTC DataChannel (or relay fallback).
   const pumpOutgoingChunks = useCallback(
     async (sessionId: string, roomId: string, transferId: string) => {
       while (true) {
         const res = await backend.nextOutgoingChunk(sessionId, transferId);
         if (!res.wire_envelope_json) break;
-        signalRef.current?.sendRelay(roomId, res.wire_envelope_json);
+        sendEncryptedPayload(sessionId, roomId, res.wire_envelope_json);
       }
       await refreshSnapshot();
     },
-    [refreshSnapshot]
+    [refreshSnapshot, sendEncryptedPayload]
   );
 
-  // Initialize stateless signaling client & call manager once.
+  // Decrypt and process an incoming encrypted WireEnvelope from either DataChannel or signaling.
+  const handleIncomingEnvelope = useCallback(
+    async (roomId: string, payloadJson: string) => {
+      try {
+        const event = await backend.receiveWireEnvelope(payloadJson);
+        if (event.kind === 'message') {
+          const receipt = await backend.encryptReadReceipt(event.session_id, event.message.id);
+          if (receipt) {
+            sendEncryptedPayload(event.session_id, roomId, receipt);
+          }
+        } else if (event.kind === 'file_offer') {
+          setFilesModalOpen(true);
+          setNotice(`Incoming file offer: ${event.transfer.file_name}`);
+        } else if (event.kind === 'file_answer' && event.accepted) {
+          await pumpOutgoingChunks(event.session_id, roomId, event.transfer_id);
+        } else if (event.kind === 'burn_notice') {
+          dataChannelRef.current?.close(event.session_id);
+          signalRef.current?.leave(roomId);
+          setNotice('Session burned and wiped from RAM.');
+        } else if (event.kind === 'call_signal') {
+          const settings = snapshotRef.current?.settings;
+          if (!settings) return;
+          if (
+            event.signal_kind === 'dc_offer' ||
+            event.signal_kind === 'dc_answer' ||
+            event.signal_kind === 'dc_ice'
+          ) {
+            await dataChannelRef.current?.handleSignal(
+              event.session_id,
+              settings,
+              event.signal_kind,
+              event.payload_json
+            );
+            return;
+          }
+          if (event.signal_kind === 'offer') {
+            setActiveCallSessionId(event.session_id);
+            const wantsVideo = event.payload_json.includes('m=video');
+            setCallWithVideo(wantsVideo);
+            setCallError(null);
+          }
+          await callManagerRef.current?.handleSignal(
+            settings,
+            event.call_id,
+            event.signal_kind,
+            event.payload_json,
+            (stream) => setLocalStream(stream)
+          );
+        }
+        await refreshSnapshot();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to decrypt incoming frame.');
+      }
+    },
+    [pumpOutgoingChunks, refreshSnapshot, sendEncryptedPayload]
+  );
+
+  // Initialize stateless signaling client, WebRTC DataChannel manager, and call manager.
   useEffect(() => {
-    if (!tauriAvailable) return;
+    if (!backendReady) return;
 
     const signal = new SignalingClient({
       onSocketState: () => {},
@@ -99,77 +177,58 @@ export default function App() {
       onPeerCount: async (roomId, count) => {
         const session = snapshotRef.current?.sessions.find((s) => s.room_id === roomId);
         if (!session) return;
-        const mode =
-          count >= 2
-            ? snapshotRef.current?.settings.privacy_mode === 'relay_only'
-              ? 'relayed'
-              : 'direct_p2p'
-            : 'offline';
-        await backend.setConnectionMode(session.session_id, mode);
-        await refreshSnapshot();
+        if (count < 2 && !dataChannelRef.current?.isOpen(session.session_id)) {
+          await backend.setConnectionMode(session.session_id, 'offline');
+          await refreshSnapshot();
+        } else if (count >= 2 && session.connection_mode === 'offline') {
+          await backend.setConnectionMode(session.session_id, 'connecting');
+          await refreshSnapshot();
+        }
       },
       onPayload: async (roomId, payloadJson) => {
         const session = snapshotRef.current?.sessions.find((s) => s.room_id === roomId);
         if (!session) return;
 
-        // If initiator receives an unencrypted signed HandshakeAccept code, finish handshake.
+        // Signed HandshakeAccept finishes the X25519 exchange, then initiator starts WebRTC DataChannel.
         if (payloadJson.startsWith('hta1:') && session.handshake_state === 'awaiting_peer_accept') {
           try {
             await backend.completeHandshake(session.session_id, payloadJson);
-            await backend.setConnectionMode(
-              session.session_id,
-              snapshotRef.current?.settings.privacy_mode === 'relay_only'
-                ? 'relayed'
-                : 'direct_p2p'
-            );
+            await backend.setConnectionMode(session.session_id, 'connecting');
             await refreshSnapshot();
-            setNotice('Encrypted session ready. Verify the Safety Number before sharing secrets.');
+            const settings = snapshotRef.current?.settings;
+            if (settings) {
+              await dataChannelRef.current?.connectInitiator(session.session_id, settings);
+            }
+            setNotice('Handshake complete. Opening direct encrypted WebRTC channel...');
           } catch (err) {
             setError(err instanceof Error ? err.message : 'Handshake completion failed.');
           }
           return;
         }
 
-        // Otherwise decrypt via Rust forward-secret ratchet.
-        try {
-          const event = await backend.receiveWireEnvelope(payloadJson);
-          if (event.kind === 'message') {
-            const receipt = await backend.encryptReadReceipt(event.session_id, event.message.id);
-            if (receipt) {
-              signal.sendRelay(roomId, receipt);
-            }
-          } else if (event.kind === 'file_offer') {
-            setFilesModalOpen(true);
-            setNotice(`Incoming file offer: ${event.transfer.file_name}`);
-          } else if (event.kind === 'file_answer' && event.accepted) {
-            await pumpOutgoingChunks(event.session_id, roomId, event.transfer_id);
-          } else if (event.kind === 'burn_notice') {
-            signal.leave(roomId);
-            setNotice('Session burned and wiped from RAM.');
-          } else if (event.kind === 'call_signal') {
-            const settings = snapshotRef.current?.settings;
-            if (!settings) return;
-            if (event.signal_kind === 'offer') {
-              setActiveCallSessionId(event.session_id);
-              const wantsVideo = event.payload_json.includes('m=video');
-              setCallWithVideo(wantsVideo);
-              setCallError(null);
-            }
-            await callManagerRef.current?.handleSignal(
-              settings,
-              event.call_id,
-              event.signal_kind,
-              event.payload_json,
-              (stream) => setLocalStream(stream)
-            );
-          }
-          await refreshSnapshot();
-        } catch (err) {
-          setError(err instanceof Error ? err.message : 'Failed to decrypt incoming frame.');
-        }
+        await handleIncomingEnvelope(roomId, payloadJson);
       },
     });
     signalRef.current = signal;
+
+    const dataChannel = new DataChannelManager({
+      onSendSignal: async (sessionId, kind, payloadJson) => {
+        const session = snapshotRef.current?.sessions.find((s) => s.session_id === sessionId);
+        if (!session) return;
+        const wire = await backend.encryptCallSignal(sessionId, 'dc', kind, payloadJson);
+        signal.sendRelay(session.room_id, wire);
+      },
+      onMessage: (sessionId, payloadJson) => {
+        const session = snapshotRef.current?.sessions.find((s) => s.session_id === sessionId);
+        if (!session) return;
+        void handleIncomingEnvelope(session.room_id, payloadJson);
+      },
+      onConnectionMode: async (sessionId, mode) => {
+        await backend.setConnectionMode(sessionId, mode).catch(() => {});
+        await refreshSnapshot();
+      },
+    });
+    dataChannelRef.current = dataChannel;
 
     const callManager = new CallManager({
       onSendSignal: async (callId, kind, payloadJson) => {
@@ -204,31 +263,54 @@ export default function App() {
 
     return () => {
       callManager.stop();
+      dataChannel.closeAll();
       signal.closeAll();
     };
-  }, [tauriAvailable, refreshSnapshot, pumpOutgoingChunks, activeCallSessionId]);
+  }, [backendReady, refreshSnapshot, handleIncomingEnvelope, activeCallSessionId]);
 
-  // Initial snapshot load.
+  // Boot either Tauri IPC or browser WASM backend and load initial snapshot.
   useEffect(() => {
-    if (!tauriAvailable) {
-      setLoading(false);
-      return;
-    }
-    void refreshSnapshot()
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load backend state.'))
-      .finally(() => setLoading(false));
-  }, [tauriAvailable, refreshSnapshot]);
+    let active = true;
+    void (async () => {
+      try {
+        const mode = await backend.ensureReady();
+        if (!active) return;
+        setBackendReady(true);
+        setRuntimeLabel(
+          mode === 'tauri' ? 'tauri-native (hidetalk-core)' : 'web-wasm (hidetalk-core)'
+        );
+        const initial = await backend.getSnapshot();
+        const autoUrl = defaultSignalingUrlForRuntime();
+        if (initial.settings.signaling_url === 'ws://127.0.0.1:8787/ws' && autoUrl !== initial.settings.signaling_url) {
+          await backend.updateSettings({ ...initial.settings, signaling_url: autoUrl });
+          setSnapshot(await backend.getSnapshot());
+        } else {
+          setSnapshot(initial);
+        }
+      } catch (err) {
+        if (!active) return;
+        setBackendReady(false);
+        setRuntimeLabel('backend unavailable');
+        setError(err instanceof Error ? err.message : 'Failed to initialize backend.');
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Disappearing message TTL pruning loop (every 1s when sessions exist).
   useEffect(() => {
-    if (!tauriAvailable || !snapshot || snapshot.sessions.length === 0) return;
+    if (!backendReady || !snapshot || snapshot.sessions.length === 0) return;
     const id = window.setInterval(() => {
       void backend.pruneExpiredMessages().then((removed) => {
         if (removed > 0) void refreshSnapshot();
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [tauriAvailable, snapshot, refreshSnapshot]);
+  }, [backendReady, snapshot, refreshSnapshot]);
 
   const activeSession: SessionSnapshot | null =
     snapshot?.sessions.find((s) => s.session_id === activeSessionId) ?? null;
@@ -304,10 +386,8 @@ export default function App() {
       const joined = await backend.joinInvite(code);
       setPendingAcceptCodes((prev) => ({ ...prev, [joined.session_id]: joined.accept_code }));
       signalRef.current?.join(joined.room_id, snapshot.settings.signaling_url);
-      // Relay accept code as soon as signaling socket opens.
-      window.setTimeout(() => {
-        signalRef.current?.sendRelay(joined.room_id, joined.accept_code);
-      }, 450);
+      // Queued automatically while WebSocket connects, flushed on open.
+      signalRef.current?.sendRelay(joined.room_id, joined.accept_code);
       await refreshSnapshot();
       setActiveSessionId(joined.session_id);
     } catch (err) {
@@ -356,7 +436,7 @@ export default function App() {
     setError(null);
     try {
       const out = await backend.encryptTextMessage(activeSession.session_id, draftMessage);
-      signalRef.current?.sendRelay(activeSession.room_id, out.wire_envelope_json);
+      sendEncryptedPayload(activeSession.session_id, activeSession.room_id, out.wire_envelope_json);
       setDraftMessage('');
       await refreshSnapshot();
     } catch (err) {
@@ -369,11 +449,11 @@ export default function App() {
     if (!activeSession || !snapshot?.settings.send_typing_indicators) return;
     if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
     void backend.encryptTyping(activeSession.session_id, val.length > 0).then((wire) => {
-      if (wire) signalRef.current?.sendRelay(activeSession.room_id, wire);
+      if (wire) sendEncryptedPayload(activeSession.session_id, activeSession.room_id, wire);
     });
     typingTimerRef.current = window.setTimeout(() => {
       void backend.encryptTyping(activeSession.session_id, false).then((wire) => {
-        if (wire) signalRef.current?.sendRelay(activeSession.room_id, wire);
+        if (wire) sendEncryptedPayload(activeSession.session_id, activeSession.room_id, wire);
       });
     }, 1500);
   };
@@ -392,7 +472,7 @@ export default function App() {
         file.type || 'application/octet-stream',
         b64
       );
-      signalRef.current?.sendRelay(activeSession.room_id, offer.wire_envelope_json);
+      sendEncryptedPayload(activeSession.session_id, activeSession.room_id, offer.wire_envelope_json);
       await refreshSnapshot();
       setFilesModalOpen(true);
     } catch (err) {
@@ -405,7 +485,7 @@ export default function App() {
     setError(null);
     try {
       const res = await backend.answerFileOffer(activeSession.session_id, transferId, accepted);
-      signalRef.current?.sendRelay(activeSession.room_id, res.wire_envelope_json);
+      sendEncryptedPayload(activeSession.session_id, activeSession.room_id, res.wire_envelope_json);
       await refreshSnapshot();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to answer transfer.');
@@ -417,7 +497,7 @@ export default function App() {
     setError(null);
     try {
       const res = await backend.cancelFileTransfer(activeSession.session_id, transferId);
-      signalRef.current?.sendRelay(activeSession.room_id, res.wire_envelope_json);
+      sendEncryptedPayload(activeSession.session_id, activeSession.room_id, res.wire_envelope_json);
       await refreshSnapshot();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to cancel transfer.');
@@ -466,8 +546,9 @@ export default function App() {
   const handleBurnSession = async (session: SessionSnapshot) => {
     const noticeWire = await backend.burnSession(session.session_id);
     if (noticeWire) {
-      signalRef.current?.sendRelay(session.room_id, noticeWire);
+      sendEncryptedPayload(session.session_id, session.room_id, noticeWire);
     }
+    dataChannelRef.current?.close(session.session_id);
     signalRef.current?.leave(session.room_id);
     if (activeCallSessionId === session.session_id) {
       callManagerRef.current?.stop();
@@ -481,8 +562,9 @@ export default function App() {
     const notices = await backend.burnAllSessions();
     for (const [sid, wire] of notices) {
       const s = snapshot?.sessions.find((item) => item.session_id === sid);
-      if (s) signalRef.current?.sendRelay(s.room_id, wire);
+      if (s) sendEncryptedPayload(sid, s.room_id, wire);
     }
+    dataChannelRef.current?.closeAll();
     signalRef.current?.closeAll();
     callManagerRef.current?.stop();
     setActiveCallSessionId(null);
@@ -554,7 +636,8 @@ export default function App() {
         <OnboardingScreen
           busy={busy}
           error={error}
-          tauriAvailable={tauriAvailable}
+          runtimeLabel={runtimeLabel}
+          backendReady={backendReady}
           onCreateIdentity={handleCreateIdentity}
         />
       ) : (

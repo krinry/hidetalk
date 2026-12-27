@@ -1,0 +1,18 @@
+[package]
+name = "hidetalk-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin wasm-bindgen wrapper over hidetalk-core so the exact same Rust backend runs in browsers (Cloudflare Workers static assets)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hidetalk-core = { path = "../hidetalk-core" }
+wasm-bindgen = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+js-sys = "0.3"
+getrandom = { version = "0.2", features = ["js"] }
