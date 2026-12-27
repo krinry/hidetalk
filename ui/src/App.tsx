@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { backend, isTauriRuntime } from './bridge/backend';
 import type { AppStateSnapshot, PrivacySettings, SessionSnapshot } from './bridge/types';
 import { CallOverlay } from './screens/CallOverlay';
-import { FileTransferSheet } from './screens/FileTransferSheet';
+import { FileTransferSheet, type TransferMetric } from './screens/FileTransferSheet';
 import { OnboardingScreen } from './screens/OnboardingScreen';
 import { PairVerifyModal } from './screens/PairVerifyModal';
 import { SettingsModal } from './screens/SettingsModal';
@@ -37,6 +37,7 @@ export default function App() {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [filesModalOpen, setFilesModalOpen] = useState(false);
   const [pendingAcceptCodes, setPendingAcceptCodes] = useState<Record<string, string>>({});
+  const [transferMetrics, setTransferMetrics] = useState<Record<string, TransferMetric>>({});
 
   const [draftMessage, setDraftMessage] = useState('');
   const [activeCallSessionId, setActiveCallSessionId] = useState<string | null>(null);
@@ -54,6 +55,8 @@ export default function App() {
   const dataChannelRef = useRef<DataChannelManager | null>(null);
   const callManagerRef = useRef<CallManager | null>(null);
   const typingTimerRef = useRef<number | null>(null);
+  const transferTimingRef = useRef<Map<string, { startMs: number; lastUiMs: number }>>(new Map());
+  const snapshotRefreshTimerRef = useRef<number | null>(null);
 
   snapshotRef.current = snapshot;
 
@@ -65,6 +68,26 @@ export default function App() {
         return true;
       }
       return signalRef.current?.sendRelay(roomId, wireEnvelopeJson) ?? false;
+    },
+    []
+  );
+
+  // Backpressure-aware sender for chunked file transfers so SCTP/WebSocket queues never overflow.
+  const sendEncryptedPayloadBackpressure = useCallback(
+    async (
+      sessionId: string,
+      roomId: string,
+      wireEnvelopeJson: string
+    ): Promise<'direct_p2p' | 'relayed' | 'signal_relay' | null> => {
+      if (dataChannelRef.current?.isOpen(sessionId)) {
+        const sent = await dataChannelRef.current.sendWithBackpressure(sessionId, wireEnvelopeJson);
+        if (sent) {
+          const mode = snapshotRef.current?.sessions.find((s) => s.session_id === sessionId)?.connection_mode;
+          return mode === 'relayed' ? 'relayed' : 'direct_p2p';
+        }
+      }
+      const relayed = await signalRef.current?.sendRelayWithBackpressure(roomId, wireEnvelopeJson);
+      return relayed ? 'signal_relay' : null;
     },
     []
   );
@@ -96,17 +119,89 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pairModalOpen, settingsModalOpen, filesModalOpen]);
 
-  // Helper to send an encrypted file's remaining chunks over WebRTC DataChannel (or relay fallback).
+  // Coalesce rapid snapshot refreshes (e.g. during chunked file transfers) to avoid 100+ full
+  // WASM->JSON->React re-renders per file while keeping progress bars responsive.
+  const scheduleRefreshSnapshot = useCallback(() => {
+    if (snapshotRefreshTimerRef.current !== null) return;
+    snapshotRefreshTimerRef.current = window.setTimeout(() => {
+      snapshotRefreshTimerRef.current = null;
+      void refreshSnapshot();
+    }, 120);
+  }, [refreshSnapshot]);
+
+  const recordTransferProgress = useCallback(
+    (
+      transferId: string,
+      completedChunks: number,
+      totalChunks: number,
+      totalSize: number,
+      via: TransferMetric['via'],
+      force = false
+    ) => {
+      const now = performance.now();
+      let timing = transferTimingRef.current.get(transferId);
+      if (!timing || completedChunks <= 1) {
+        timing = { startMs: now, lastUiMs: 0 };
+        transferTimingRef.current.set(transferId, timing);
+      }
+      if (!force && now - timing.lastUiMs < 120 && completedChunks < totalChunks) {
+        return;
+      }
+      timing.lastUiMs = now;
+      const elapsedSec = Math.max(0.05, (now - timing.startMs) / 1000);
+      const ratio = totalChunks > 0 ? Math.min(1, completedChunks / totalChunks) : 0;
+      const doneBytes = totalSize * ratio;
+      const speedBps = doneBytes / elapsedSec;
+      const remainingBytes = Math.max(0, totalSize - doneBytes);
+      const etaSeconds = speedBps > 0 ? remainingBytes / speedBps : -1;
+
+      setTransferMetrics((prev) => ({
+        ...prev,
+        [transferId]: { speedBps, etaSeconds, via },
+      }));
+    },
+    []
+  );
+
+  // Helper to send an encrypted file's remaining chunks with backpressure and throttled progress.
   const pumpOutgoingChunks = useCallback(
     async (sessionId: string, roomId: string, transferId: string) => {
-      while (true) {
-        const res = await backend.nextOutgoingChunk(sessionId, transferId);
-        if (!res.wire_envelope_json) break;
-        sendEncryptedPayload(sessionId, roomId, res.wire_envelope_json);
+      try {
+        while (true) {
+          const res = await backend.nextOutgoingChunk(sessionId, transferId);
+          if (!res.wire_envelope_json) break;
+          const via = await sendEncryptedPayloadBackpressure(
+            sessionId,
+            roomId,
+            res.wire_envelope_json
+          );
+          if (!via) {
+            setError('Connection dropped while sending file chunk. Transfer paused.');
+            break;
+          }
+          const t = res.transfer;
+          const isLast = t.completed_chunks >= t.total_chunks || t.status === 'completed';
+          recordTransferProgress(
+            transferId,
+            t.completed_chunks,
+            t.total_chunks,
+            t.total_size,
+            via,
+            isLast || t.completed_chunks === 1
+          );
+          if (isLast) {
+            await refreshSnapshot();
+          } else {
+            scheduleRefreshSnapshot();
+          }
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'File transfer failed while sending.');
+      } finally {
+        await refreshSnapshot();
       }
-      await refreshSnapshot();
     },
-    [refreshSnapshot, sendEncryptedPayload]
+    [recordTransferProgress, refreshSnapshot, scheduleRefreshSnapshot, sendEncryptedPayloadBackpressure]
   );
 
   // Decrypt and process an incoming encrypted WireEnvelope from either DataChannel or signaling.
@@ -114,6 +209,36 @@ export default function App() {
     async (roomId: string, payloadJson: string) => {
       try {
         const event = await backend.receiveWireEnvelope(payloadJson);
+        if (event.kind === 'file_chunk') {
+          const t = event.transfer;
+          const mode = snapshotRef.current?.sessions.find(
+            (s) => s.session_id === event.session_id
+          )?.connection_mode;
+          const via: TransferMetric['via'] =
+            dataChannelRef.current?.isOpen(event.session_id)
+              ? mode === 'relayed'
+                ? 'relayed'
+                : 'direct_p2p'
+              : 'signal_relay';
+          const isFinal =
+            t.status === 'completed' ||
+            t.status === 'integrity_failed' ||
+            t.status === 'cancelled';
+          recordTransferProgress(
+            t.transfer_id,
+            t.completed_chunks,
+            t.total_chunks,
+            t.total_size,
+            via,
+            isFinal || t.completed_chunks === 1
+          );
+          if (isFinal) {
+            await refreshSnapshot();
+          } else {
+            scheduleRefreshSnapshot();
+          }
+          return;
+        }
         if (event.kind === 'message') {
           const receipt = await backend.encryptReadReceipt(event.session_id, event.message.id);
           if (receipt) {
@@ -123,7 +248,7 @@ export default function App() {
           setFilesModalOpen(true);
           setNotice(`Incoming file offer: ${event.transfer.file_name}`);
         } else if (event.kind === 'file_answer' && event.accepted) {
-          await pumpOutgoingChunks(event.session_id, roomId, event.transfer_id);
+          void pumpOutgoingChunks(event.session_id, roomId, event.transfer_id);
         } else if (event.kind === 'burn_notice') {
           dataChannelRef.current?.close(event.session_id);
           signalRef.current?.leave(roomId);
@@ -163,7 +288,13 @@ export default function App() {
         setError(err instanceof Error ? err.message : 'Failed to decrypt incoming frame.');
       }
     },
-    [pumpOutgoingChunks, refreshSnapshot, sendEncryptedPayload]
+    [
+      pumpOutgoingChunks,
+      recordTransferProgress,
+      refreshSnapshot,
+      scheduleRefreshSnapshot,
+      sendEncryptedPayload,
+    ]
   );
 
   // Initialize stateless signaling client, WebRTC DataChannel manager, and call manager.
@@ -263,6 +394,10 @@ export default function App() {
     callManagerRef.current = callManager;
 
     return () => {
+      if (snapshotRefreshTimerRef.current !== null) {
+        window.clearTimeout(snapshotRefreshTimerRef.current);
+        snapshotRefreshTimerRef.current = null;
+      }
       callManager.stop();
       dataChannel.closeAll();
       signal.closeAll();
@@ -806,11 +941,19 @@ export default function App() {
                         className={
                           activeSession.connection_mode === 'direct_p2p'
                             ? 'badge badge-ok'
-                            : activeSession.connection_mode === 'relayed'
+                            : activeSession.connection_mode === 'relayed' ||
+                              activeSession.connection_mode === 'connecting'
                             ? 'badge badge-warn'
                             : 'badge'
                         }
                       >
+                        <span
+                          className={
+                            activeSession.connection_mode === 'connecting'
+                              ? 'status-dot status-dot-pulse'
+                              : 'status-dot'
+                          }
+                        />
                         {connectionBadgeLabel(activeSession.connection_mode)}
                       </span>
                       <span className="badge mono">
@@ -984,6 +1127,8 @@ export default function App() {
       {filesModalOpen && activeSession && (
         <FileTransferSheet
           transfers={activeSession.transfers}
+          connectionMode={activeSession.connection_mode}
+          metrics={transferMetrics}
           onClose={() => setFilesModalOpen(false)}
           onAnswer={handleAnswerTransfer}
           onCancel={handleCancelTransfer}

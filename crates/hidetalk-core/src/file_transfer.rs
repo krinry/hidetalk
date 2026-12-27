@@ -8,7 +8,9 @@ use crate::error::{CoreError, CoreResult};
 
 pub const MIN_CHUNK_SIZE: usize = 64 * 1024; // 64 KB
 pub const MAX_CHUNK_SIZE: usize = 1024 * 1024; // 1 MB
-pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+// 120 KB raw fits safely under both Chrome's 256 KB SCTP limit and the Worker's
+// 256 KB frame cap even after double base64 + XChaCha20-Poly1305 JSON wrapping (~214 KB).
+pub const DEFAULT_CHUNK_SIZE: usize = 120 * 1024;
 /// Soft web/RAM warning threshold (25 MB) per PRD open decision guidance.
 pub const RAM_WARNING_BYTES: u64 = 25 * 1024 * 1024;
 

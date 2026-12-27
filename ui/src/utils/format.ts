@@ -4,6 +4,20 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function formatSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '--';
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+export function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '--';
+  if (seconds < 1) return '<1s left';
+  if (seconds < 60) return `~${Math.ceil(seconds)}s left`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.ceil(seconds % 60);
+  return `~${mins}m ${secs}s left`;
+}
+
 export function formatTime(ms: number): string {
   const date = new Date(ms);
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });

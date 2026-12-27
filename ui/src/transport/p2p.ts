@@ -275,6 +275,20 @@ export class SignalingClient {
     return true;
   }
 
+  async sendRelayWithBackpressure(roomId: string, payloadJson: string): Promise<boolean> {
+    const ws = this.sockets.get(roomId);
+    if (!ws || ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+      return false;
+    }
+    // Pace relay fallback frames so the browser WebSocket buffer never spikes or stalls.
+    let spins = 0;
+    while (ws.readyState === WebSocket.OPEN && ws.bufferedAmount > 512 * 1024 && spins < 200) {
+      await new Promise((resolve) => window.setTimeout(resolve, 15));
+      spins += 1;
+    }
+    return this.sendRelay(roomId, payloadJson);
+  }
+
   leave(roomId: string): void {
     this.outbox.delete(roomId);
     const ws = this.sockets.get(roomId);
@@ -324,8 +338,53 @@ export class DataChannelManager {
   send(sessionId: string, payloadJson: string): boolean {
     const ch = this.channels.get(sessionId);
     if (!ch || ch.readyState !== 'open') return false;
-    ch.send(payloadJson);
-    return true;
+    try {
+      ch.send(payloadJson);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Send large streams (file chunks) with SCTP backpressure via `bufferedamountlow`
+   * so Chrome/Firefox/Safari never overflow the send queue or stall at 0%.
+   */
+  async sendWithBackpressure(sessionId: string, payloadJson: string): Promise<boolean> {
+    const ch = this.channels.get(sessionId);
+    if (!ch || ch.readyState !== 'open') return false;
+
+    const highWaterMark = 1024 * 1024; // 1 MB queued
+    if (ch.bufferedAmount > highWaterMark) {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          ch.removeEventListener('bufferedamountlow', onLow);
+          ch.removeEventListener('close', done);
+          window.clearTimeout(timer);
+          resolve();
+        };
+        const onLow = () => done();
+        const timer = window.setTimeout(done, 1500);
+        ch.addEventListener('bufferedamountlow', onLow);
+        ch.addEventListener('close', done);
+      });
+    }
+
+    if (ch.readyState !== 'open') return false;
+    try {
+      ch.send(payloadJson);
+      return true;
+    } catch {
+      // One brief retry after yielding if the browser send queue hit a transient spike.
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      if (ch.readyState !== 'open') return false;
+      try {
+        ch.send(payloadJson);
+        return true;
+      } catch {
+        return false;
+      }
+    }
   }
 
   async connectInitiator(sessionId: string, settings: PrivacySettings): Promise<void> {
@@ -437,6 +496,7 @@ export class DataChannelManager {
     pc: RTCPeerConnection,
     channel: RTCDataChannel
   ): void {
+    channel.bufferedAmountLowThreshold = 256 * 1024;
     this.channels.set(sessionId, channel);
     channel.onopen = () => {
       void detectRouteMode(pc).then((mode) => {
